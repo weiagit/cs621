@@ -1,0 +1,560 @@
+---
+title: "Defect Detection Accuracy (General)"
+output: html_document
+date: "2025-1-29"
+---
+
+## Introduction
+
+In this file, you find part of our results for research question 1 (specifically as it relates to accuracy and exercise and accuracy and ai). We start this file with loading data (the same as all other files) and then delve into our main findings. Readers interested in verifying the main result in RQ1 should search for the string "Research Question 1". 
+
+
+## Packages
+
+
+```{r}
+# import packages
+library(lme4)     # mixed models
+library(dplyr)    # dataframe manipulation
+library(readr)    # reading in the data
+library(emmeans)  # likelihood ratio testing
+library(purrr)    # for map()
+library(lattice)  # for xyplot()
+library(TAF)      # setting up output file directory structure during model fitting
+library(moments)  # skewness for selecting between additive and multiplicative models of response times
+library(ordinal)
+library(performance)
+
+library(ggplot2)
+
+
+#If you get an error, you likely need to install the packages using the "install.package('insert-package-name-here')" command
+```
+
+
+## Notebook configurable settings
+
+We name of the directory write output to and we make an overall output directory (model summaries, stats, etc. will all go here)
+
+```{r}
+# name the directories to read data from and write output to
+input_version = 2
+output_version = 'programming-v2'
+
+```
+
+
+```{r}
+
+outputdir = sprintf("%s/../candidate-models/regression-models-%s",getwd(), output_version)
+#mkdir(outputdir)
+```
+
+
+## Loading Data
+For consistency, we output the number of rows in our data which represent trials or items -- each row represents an instance where a participant answered a stimulus question.
+```{r}
+#setwd("..")
+input_file = sprintf("%s/../preprocessed-data/full-data-version-%d/programming-full-data.csv", getwd(), input_version)
+data <- read.csv(input_file)
+
+
+nrow(data)
+
+```
+
+## Data Management
+
+In this step, we want to calculate each participant's IPAQ score (informally, this represents the participants fitness level). We will be considering this as a candidate fixed effect in our model later.
+```{r Nans}
+
+# Helper to force numeric and turn NAs/blanks into 0
+nz <- function(x) {
+  x <- suppressWarnings(as.numeric(x))
+  x[is.na(x)] <- 0
+  x
+}
+
+# Coerce all inputs
+data$days_vigorous    <- nz(data$days_vigorous)
+data$minutes_vigorous <- nz(data$minutes_vigorous)
+data$days_moderate    <- nz(data$days_moderate)
+data$minutes_moderate <- nz(data$minutes_moderate)
+data$days_walking     <- nz(data$days_walking)
+data$minutes_walking  <- nz(data$minutes_walking)   # important: was <chr>
+data$hours_sitting    <- nz(data$hours_sitting)
+
+# MET constants from IPAQ scoring guidelines
+MET_VIG  <- 8.0
+MET_MOD  <- 4.0
+MET_WALK <- 3.3
+
+# Component MET-min/week scores
+data$vigorous_met <- ifelse(
+  data$days_vigorous > 0 & data$minutes_vigorous > 0,
+  data$days_vigorous * data$minutes_vigorous * MET_VIG,
+  0
+)
+
+data$moderate_met <- ifelse(
+  data$days_moderate > 0 & data$minutes_moderate > 0,
+  data$days_moderate * data$minutes_moderate * MET_MOD,
+  0
+)
+
+data$walking_met <- ifelse(
+  data$days_walking > 0 & data$minutes_walking > 0,
+  data$days_walking * data$minutes_walking * MET_WALK,
+  0
+)
+
+# Total IPAQ MET-min/week
+data$ipa_total_met <- data$vigorous_met + data$moderate_met + data$walking_met
+
+# Number of days doing ANY activity (required for categorization)
+data$total_days_any <- data$days_vigorous + data$days_moderate + data$days_walking
+
+# IPAQ categorical classification HIGH / MODERATE / LOW
+data$ipaq_category <- "Low"   # default
+
+# High:
+data$ipaq_category[
+  (data$days_vigorous >= 3 & data$ipa_total_met >= 1500) |
+  (data$total_days_any >= 7 & data$ipa_total_met >= 3000)
+] <- "High"
+
+# Moderate (only if not High):
+data$ipaq_category[
+  data$ipaq_category != "High" &
+  (
+    (data$days_vigorous >= 3 & data$minutes_vigorous >= 20) |
+    (data$days_moderate >= 5 & data$minutes_moderate >= 30) |
+    (data$days_walking  >= 5 & data$minutes_walking  >= 30) |
+    (data$total_days_any >= 5 & data$ipa_total_met >= 600)
+  )
+] <- "Moderate"
+
+# Done! You now have:
+# vigorous_met, moderate_met, walking_met, ipa_total_met, ipaq_category
+
+# Optional quick checks:
+#table(data$ipaq_category)
+#summary(data$ipa_total_met)
+
+
+
+```
+
+
+## Selecting data
+
+We care to understand the relatioship between ai and accuracy as well as the relationship between exercise and accuracy. If a participant reported not using AI when they were in the AI group, we remove those specific data points.
+```{r}
+df <- data[data$read_ai != "No",]
+
+nrow(df)
+```
+
+
+
+
+In this step, we make a column that encodes correctness to binary outcomes (i.e., correct = 1 and inccorect = 0)
+
+```{r}
+
+# 1. Make a numeric 0/1 (1 = correct Y, 0 = incorrect N)
+df$bug_found_num <- ifelse(df$correctly_identifies_bug_scorer_2 == "Y", 1,
+                            ifelse(df$correctly_identifies_bug_scorer_2 == "N", 0, NA))
+
+
+```
+
+
+
+
+
+
+
+## Mixed Effects Regression Analysis
+
+### Specify Candidate Fixed Effects 
+
+In this step, we first define the set of candidate fixed-effect terms to consider in the mixed-effects regression models. The core predictors (`exercise`, `AI`, and `sequence number`) are included in every model because they represent the primary experimental manipulations and account for trial order (i.e., potential learning or fatigue effects). 
+
+Additional covariates and motivated interactions are then considered as optional terms during model comparison. These include `project_name` (controls for differences in difficulty across programming tasks), `ipaq_category` (accounts for differences in participants' physical activity levels), `occupation` (controls for variation associated with participants' professional background.), and `zoom_self` (which indicates whether participants completed the session by self-recording or under live supervision via Zoom).
+
+
+```{r}
+
+
+# Core Main Effects
+#These are our main experimental manipulations + learning effect (seq_num)
+core_mains <- c("exercise", "ai", "seq_num")
+
+# covariates
+optional_mains <- c("project_name", "ipaq_category", "zoom_self", "occupation")
+
+# Optional interactions
+candidate_interactions <- c(
+  "exercise * ai",
+  "exercise * ipaq_category", #perhaps the effect of exericse on bug detection is mediated by participant's fitness level
+  "exercise * seq_num" #perhaps the effects of exercise changes as you solve problems
+  
+)
+
+```
+
+
+In this step, we now generate a plausible fixed effects structures given that we have 3 core fixed effects 
+
+```{r}
+make_fixed_forms <- function(core_mains, optional_mains, candidate_interactions) {
+  fixed_forms <- character(0)
+  
+  ## 1) Parse interactions into list(name, vars)
+  interaction_defs <- lapply(candidate_interactions, function(trm) {
+    vars <- trimws(strsplit(trm, "\\*")[[1]])
+    list(
+      name = paste(vars, collapse = ":"),  # use ":" in the formula
+      vars = vars
+    )
+  })
+  
+  ## 2) All subsets of optional mains (including empty set)
+  opt_subsets <- list(character(0))
+  if (length(optional_mains) > 0) {
+    for (k in 1:length(optional_mains)) {
+      opt_subsets <- c(
+        opt_subsets,
+        combn(optional_mains, k, simplify = FALSE)
+      )
+    }
+  }
+  
+  ## 3) All subsets of interactions (including empty)
+  int_subsets <- list(integer(0))
+  n_int <- length(interaction_defs)
+  if (n_int > 0) {
+    for (k in 1:n_int) {
+      int_subsets <- c(
+        int_subsets,
+        combn(seq_len(n_int), k, simplify = FALSE)
+      )
+    }
+  }
+  
+  ## 4) Build RHS strings
+  for (opt_set in opt_subsets) {
+    for (int_idx_set in int_subsets) {
+      
+      if (length(int_idx_set) == 0) {
+        int_terms <- character(0)
+        int_vars  <- character(0)
+        int_defs  <- list()
+      } else {
+        int_defs  <- interaction_defs[int_idx_set]
+        int_terms <- vapply(int_defs, `[[`, character(1), "name")
+        int_vars  <- unique(unlist(lapply(int_defs, `[[`, "vars")))
+      }
+      
+      ## RULE 1: tp_tn only appears in interactions that include ai
+      #if (length(int_terms) > 0) {
+        #bad_tp <- vapply(int_defs, function(def) {
+          #has_tp <- "tp_tn" %in% def$vars
+          #has_ai <- "ai"    %in% def$vars
+          #has_tp && !has_ai
+        #}, logical(1))
+        #if (any(bad_tp)) next
+     # }
+      
+      ## all main-effect variables present in this model
+      mains_here <- unique(c(core_mains, opt_set))
+      
+      ## hierarchy rule: all interaction vars EXCEPT tp_tn must be in mains
+      int_vars_no_tp <- setdiff(int_vars, "tp_tn")
+      if (!all(int_vars_no_tp %in% mains_here)) {
+        next
+      }
+      
+      ## RULE 2: if exercise:ai:tp_tn present, require exercise:ai and ai:tp_tn
+      #if ("exercise:ai:tp_tn" %in% int_terms) {
+        #required_lower <- c("exercise:ai", "ai:tp_tn")
+        #if (!all(required_lower %in% int_terms)) next
+      #}
+      
+      terms <- c(core_mains, opt_set, int_terms)
+      rhs   <- paste(terms, collapse = " + ")
+      fixed_forms <- c(fixed_forms, rhs)
+    }
+  }
+  
+  unique(fixed_forms)
+}
+fixed_forms <- make_fixed_forms(core_mains, optional_mains, candidate_interactions)
+#fixed_forms[grepl("tp_tn", fixed_forms)]
+#length(fixed_forms)
+#fixed_forms
+
+```
+
+### Specify candidate random effect structures for mixed model formulas
+
+In this step, we next define a set of candidate random-effects structures for the mixed-effects regression models. These models account for the repeated-measures nature of the experiment by allowing observations from the same participant and programming task to be correlated. 
+
+We consider models with random intercepts for participants (`1 | part_id`) and programming tasks (`1 | stim_src_id`), as well as models that allow the effects of AI (`ai`) and exercise (`exercise`) to vary across participants through random slopes.
+To select an appropriate random-effects structure, we fit each candidate model using the core fixed effects (`exercise`, `ai`, and `seq_num`) and compare model fit using the Akaike Information Criterion (AIC).  BIC is also reported for transparency.
+
+
+```{r}
+
+random_structures <- c(
+  R01 = "(1 | part_id)", 
+  R02 = "(1 | stim_src_id)", 
+  R0  = "(1 | part_id) + (1 | stim_src_id)",                 # intercepts only
+  R1  = "(1 + ai | part_id) + (1 | stim_src_id)",            # AI slope
+  R2  = "(1 + exercise | part_id) + (1 | stim_src_id)",      # exercise slope
+  R3  = "(1 + ai + exercise | part_id) + (1 | stim_src_id)", # both slopes (correlated)
+  R3u = "(1 + ai + exercise || part_id) + (1 | stim_src_id)" # both slopes, no corr
+)
+
+```
+
+
+
+Checking what random effect model is best given our core fixed effects and DV
+
+
+```{r}
+
+fixed_main <- "bug_found_num ~ exercise + ai + seq_num"
+
+fit_random_structures <- function(df, fixed_main, random_structures) {
+  lapply(random_structures, function(re) {
+    f <- as.formula(paste(fixed_main, "+", re))
+    print(f)
+    glmer(
+      f,
+      data = df,
+      family = binomial,
+      control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5))
+    )
+  })
+}
+
+m_rand <- fit_random_structures(df, fixed_main, random_structures)
+sapply(m_rand, AIC)
+sapply(m_rand, BIC)
+sapply(m_rand, isSingular)
+```
+R02 is the only non-singular fit, whereas every model containing a participant random effect is singular.
+
+Based on AIC, the selected random-effects structure includes random intercepts for programming task: `(1 | stim_src_id)`.
+
+```{r }
+
+random_exprs = "(1 | stim_src_id)"
+  
+```
+
+
+
+
+
+
+
+
+Now, we combine the response variable, fixed effects, and random effects together to generate our candidate model structures. We consider 96 models.
+
+```{r}
+
+loglinear_formulae = c()
+for (fe in fixed_forms) {
+  for (re in random_exprs) {
+    f = ""
+    if (fe == "") {
+      f = sprintf("(bug_found_num) ~ %s", re)
+    } else {
+      f = sprintf("(bug_found_num) ~ %s + %s", fe, re)
+    }
+    loglinear_formulae = append(loglinear_formulae, f)
+  }
+}
+
+print(length(loglinear_formulae))
+
+```
+
+
+### Model fitting (\~2 minutes)
+
+Here, we fit all the models. Of note, we use MLE rather than REML for compatibility with the AIC model selection strategy.
+
+We also store BIC (an alternative model selection criterion) in addition to AIC here. The two have different theoretical properties, both of which may be useful. Both describe the log likelihood of a fitted model, with a penalty for model complexity. The penalty in BIC is higher than that for AIC, so optimal-BIC models tend to be smaller (with fewer parameters) than optimal-AIC models. We have done our analysis relying on AIC, but we provide BIC-based model selection here in case the reader is interested.
+
+```{r eval=FALSE}
+if (TRUE) {
+  # make an output directory for the output of all the candidate linear models
+  logtime_outputdir = 
+    sprintf("%s/bug_find_correct_model_summaries_7_1_26", outputdir)
+  mkdir(logtime_outputdir)
+  
+  # make an output file for the AIC and BIC of each model
+  metricsfile = sprintf("%s/metrics.csv", logtime_outputdir)
+  file.create(metricsfile)
+  
+  sink(file = metricsfile,
+       append = FALSE,
+       type = "output",
+       split = FALSE
+       )
+  
+  cat("formula,AIC,BIC\n")
+  
+  sink()
+  
+  for (f in loglinear_formulae) {
+    # make an output directory for the output of this specific candidate model
+    f_outputdir = sprintf("%s/%s", logtime_outputdir, gsub(" ", "", f, fixed = TRUE))
+    mkdir(f_outputdir)
+    
+    # make the individual output file
+    summaryfile = sprintf("%s/summary.txt", f_outputdir)
+    
+    file.create(summaryfile)
+    
+    # print a delimiter for console output
+    cat(sprintf("\n---------------------------------------------\n%s\n", f))
+    
+    # fit the model
+    #m = try(glmer(f, family=binomial, data=data))
+    
+    result <- tryCatch({
+      # Code that may produce an error
+      m = try(glmer(f, family=binomial, data=df))
+      # send the model summary to the summary file
+      sink(file = summaryfile,
+         append = FALSE,
+         type = "output",
+         split = FALSE
+         )
+    
+      print(summary(m))
+    
+      sink()
+      
+      # send the AIC and BIC to the metrics file
+      metrics = sprintf("%s,%f,%f\n", f, AIC(m), BIC(m))
+    
+      sink(file = metricsfile,
+         append = TRUE,
+         type = "output",
+         split = FALSE)
+    
+      cat(metrics)
+    
+      sink()
+      
+      }, error = function(e) {
+      # Handle the error
+      cat("An error occurred:", conditionMessage(e), "\n")
+      NA
+      })
+    
+  }
+}
+``` 
+
+
+
+### Model selection
+
+```{r}
+# read in the AIC/BIC data
+fin = sprintf("%s/bug_find_correct_model_summaries_7_1_26/metrics.csv", outputdir)
+log_time_models_da = read_csv(fin)
+```
+
+
+```{r}
+head(log_time_models_da[order(log_time_models_da$AIC),], n = 5)
+```
+
+```{r}
+head(log_time_models_da[order(log_time_models_da$BIC),], n = 5)
+```
+
+
+
+
+```{r}
+fA = log_time_models_da[order(log_time_models_da$AIC),]$formula[[1]]
+cat(fA)
+```
+
+
+```{r}
+fB = log_time_models_da[order(log_time_models_da$BIC),]$formula[[1]]
+cat(fB)
+```
+
+
+```{r}
+m0 = glmer(fA, family=binomial, data=df)
+#summary(m0)
+
+```
+
+
+```{r}
+m1 =  glmer(fB, family=binomial, data=df)
+#summary(m1)
+```
+
+
+Because AIC and BIC identify different preferred models, we perform a likelihood ratio test (LRT) to compare the competing nested models. This serves as an additional model comparison criterion for resolving the disagreement between the information criteria and selecting the model to carry forward.
+
+```{r}
+
+anova(m0,m1)
+```
+The likelihood ratio test did not find a significant improvement in fit for Model m0 over Model m1 (p = 0.1017). We therefore selected Model m1 for subsequent analyses. 
+
+
+## Research Question 1 (Accuracy of finding bug during the exericse treatment)
+
+We next evaluate the statistical significance of each fixed effect using likelihood ratio tests. Each test compares the selected model against a nested model that excludes the predictor of interest.
+
+
+```{r}
+fC=  (bug_found_num) ~ ai + seq_num +  (1 | stim_src_id)
+fD = (bug_found_num) ~ exercise + seq_num +   (1 | stim_src_id)
+fE = (bug_found_num) ~ exercise + ai + (1 | stim_src_id)
+
+mC = glmer(fC, family=binomial, data=df)
+mD = glmer(fD, family=binomial, data=df)
+mE = glmer(fE, family=binomial, data=df)
+
+```
+
+```{r}
+
+anova(m1, mC)  # Test contribution of exercise
+anova(m1, mD)  # Test contribution of AI
+anova(m1, mE)  # Test contribution of seq_num (learning effects)
+
+```
+
+In addition, we report (R^2) values as they are reported in the paper
+
+To quantify the overall explanatory power of the mixed-effects model, we report both the marginal and conditional (R^2) values. In mixed-effects models, a single (R^2) is not sufficient because variance is explained by both the fixed effects (the experimental predictors) and the random effects (differences among participants and stimuli). The marginal (R^2) represents the proportion of variance explained by the fixed effects alone, whereas the conditional (R^2) represents the proportion of variance explained by the full model, including both fixed and random effects. Reporting both measures provides a more complete assessment of model fit and the relative contributions of the experimental manipulations and the hierarchical structure of the data.
+
+```{r}
+
+summary(m0)
+r2(m0)
+```
+
+While AI is statisitically significant, we investigate this further in more detail via our `bug-accuracy-ai-correctness-analysis` where we investigate how AI correctness place a role instead of just general AI.
+
+
+

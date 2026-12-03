@@ -30,6 +30,18 @@ def participant():
 
 
 class TransformationTests(unittest.TestCase):
+    def test_excludes_abc1_all_tasks_and_preserves_other_participants(self):
+        excluded = participant()
+        excluded["part_id"] = " abc1 "
+        for task in transform.TASK_IDS:
+            excluded[f"{task}_q1"] = "answered"
+        included = participant()
+        included["part_id"] = "ABC10"
+        included["1_q1"] = "answered"
+        result = transform.transform_dataframe(pd.DataFrame([excluded, included]))
+        self.assertEqual(result["part_id"].tolist(), ["ABC10"])
+        self.assertEqual(result["stim_src_id"].tolist(), ["1"])
+
     def test_partial_tasks_assignments_and_demographics(self):
         row = participant()
         row["race/ethnic_8_TEXT"] = "description"

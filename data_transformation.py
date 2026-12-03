@@ -5,6 +5,7 @@ Run: python data_transformation.py INPUT.csv OUTPUT.csv
 The output is a new CSV; existing files are never overwritten. Task and
 post-task answers are preserved as exported, including their response scales.
 Blank task answers are kept when at least one of the five was answered.
+Participant ABC1 is excluded.
 """
 
 import argparse
@@ -17,6 +18,7 @@ import pandas as pd
 
 
 TASK_IDS = (1, 11, 4, 15)
+EXCLUDED_PARTICIPANT_IDS = {"ABC1"}
 TASK_QUESTIONS = {
     "q1": "method_description",
     "q2": "trust_ai",
@@ -149,6 +151,9 @@ def transform_dataframe(df):
     for _, participant in df.iterrows():
         if is_blank(participant["part_id"]):
             continue
+        part_id = str(participant["part_id"]).strip()
+        if part_id.upper() in EXCLUDED_PARTICIPANT_IDS:
+            continue
 
         for task in TASK_IDS:
             answers = {name: participant[f"{task}_{field}"] for field, name in TASK_QUESTIONS.items()}
@@ -169,7 +174,7 @@ def transform_dataframe(df):
                     raise ValueError(f"Invalid task {task} duration: {duration!r}")
 
             rows.append({
-                "part_id": str(participant["part_id"]).strip(),
+                "part_id": part_id,
                 **{field: participant[field] for field in RESPONSE_FIELDS},
                 "stim_src_id": str(task),
                 "has_bug": task in (1, 11),
