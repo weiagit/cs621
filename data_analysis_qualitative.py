@@ -1,7 +1,9 @@
 """Exploratory analysis of the trust-in-software study (one row per answered task).
 
 Run: python data_analysis_qualitative.py ["Qualitative Analysis - combined transformed_dataframe.csv"]
-Needs pandas, numpy and scipy, and the bug_id_correct column (add_bug_id_correct.py).
+Needs pandas, numpy and scipy. Uses the hand-coded Contains_bug_BINARY (1 = believes
+there is a bug, 0 = believes there is none, blank = neutral) and User_correct
+(1 = that belief matches has_bug, 0 = it does not, blank = neutral) columns.
 Rows are repeated measures from a few survey records, so tests are exploratory.
 """
 import sys
@@ -22,9 +24,9 @@ tp_tn_col = "tp_tn"
 duration_col = "duration"
 trust_ai_col = "trust_ai"
 trust_reasoning_col = "trust_ai_reasoning"
-contains_bug_col = "contains_bug"
+bug_binary_col = "Contains_bug_BINARY"
 bug_reasoning_col = "contains_bug_reasoning"
-bug_id_correct_col = "bug_id_correct"
+user_correct_col = "User_correct"
 confidence_col = "post_confidence_1"
 trust_themes_col = "trust_ai_themes"  # first "Themes" column
 bug_themes_col = "contains_bug_themes"  # second "Themes" column (pandas: "Themes.1")
@@ -49,45 +51,37 @@ AGREEMENT_SCORE = {label: score for score, label in enumerate(AGREEMENT, start=1
 CONFIDENCE_LABELS = {"Not at all confident": "1", "Extremely confident": "5"}  # endpoints exported as text
 AI_QUALITY = {"TP": "good", "TN": "good", "FP": "bad", "FN": "bad"}
 AI_CLAIM = {"TP": "bug", "FP": "bug", "TN": "no bug", "FN": "no bug"}
-BELIEVES_BUG = {"Yes", "Somewhat agree", "Agree", "Strongly agree"}
-BELIEVES_NO_BUG = {"No", "Somewhat disagree", "Disagree", "Strongly disagree"}
-
-
-def bug_belief(answer):
-    if answer in BELIEVES_BUG:
-        return "bug"
-    if answer in BELIEVES_NO_BUG:
-        return "no bug"
-    return np.nan  # neutral or missing
+BELIEF = {"1": "bug", "0": "no bug"}
 
 
 def load_data(path):
     df = pd.read_csv(path, dtype=str)
-    if bug_id_correct_col not in df.columns:
-        raise SystemExit(f"{bug_id_correct_col} is missing; run add_bug_id_correct.py first.")
+    missing = {bug_binary_col, user_correct_col} - set(df.columns)
+    if missing:
+        raise SystemExit(f"Missing columns: {sorted(missing)}")
     df = df.rename(columns={"Themes": trust_themes_col, "Themes.1": bug_themes_col})
-    df = df[df[part_id_col].notna()].copy()  # drops the blank spacer and note rows
+    df = df[df[part_id_col].notna()].copy()  # ignores any blank spacer or note rows
 
     df[has_bug_col] = df[has_bug_col].str.upper().eq("TRUE")
     for col in (duration_col, *metric_cols):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["log_duration"] = np.log(df[duration_col])
-    df[bug_id_correct_col] = pd.to_numeric(df[bug_id_correct_col], errors="coerce")
+    df[user_correct_col] = pd.to_numeric(df[user_correct_col], errors="coerce")
     df[trust_score_col] = df[trust_ai_col].map(AGREEMENT_SCORE)
     df[confidence_score_col] = pd.to_numeric(df[confidence_col].replace(CONFIDENCE_LABELS), errors="coerce")
     df[ai_quality_col] = df[tp_tn_col].map(AI_QUALITY)
     df[ai_claim_col] = df[tp_tn_col].map(AI_CLAIM)
-    df[belief_col] = df[contains_bug_col].map(bug_belief)
+    df[belief_col] = df[bug_binary_col].map(BELIEF)
     known = df[belief_col].notna() & df[ai_claim_col].notna()
     df[agrees_ai_col] = (df[belief_col] == df[ai_claim_col]).astype(float).where(known)
     for col in (trust_reasoning_col, bug_reasoning_col):
         df[f"{col}_words"] = df[col].str.count(r"\S+")
 
-    # bug_id_correct must agree with contains_bug and has_bug
+    # User_correct must be blank exactly when the belief is, and otherwise match belief vs has_bug
     decided = df[belief_col].notna()
     expected = (df[belief_col] == np.where(df[has_bug_col], "bug", "no bug")).astype(float)
-    if not np.allclose(expected[decided], df.loc[decided, bug_id_correct_col]):
-        raise SystemExit("bug_id_correct disagrees with contains_bug/has_bug; rerun add_bug_id_correct.py.")
+    if (decided != df[user_correct_col].notna()).any() or not np.allclose(expected[decided], df.loc[decided, user_correct_col]):
+        raise SystemExit(f"{user_correct_col} disagrees with {bug_binary_col} and {has_bug_col}.")
     return df
 
 
@@ -133,15 +127,15 @@ def analyze(df):
     print()
 
     # Participant bug identification
-    print("== Participant bug identification (bug_id_correct) ==")
-    scored = df[bug_id_correct_col].notna()
-    print(f"Overall accuracy: {df[bug_id_correct_col].mean():.3f} ({scored.sum()} scored, {(~scored).sum()} neutral/missing)")
+    print("== Participant bug identification (User_correct) ==")
+    scored = df[user_correct_col].notna()
+    print(f"Overall accuracy: {df[user_correct_col].mean():.3f} ({scored.sum()} scored, {(~scored).sum()} neutral/missing)")
     for by in (stimulus_col, has_bug_col, ai_quality_col, tp_tn_col):
-        print(df.groupby(by)[bug_id_correct_col].agg(["count", "sum", "mean"]).round(3))
+        print(df.groupby(by)[user_correct_col].agg(["count", "sum", "mean"]).round(3))
         print()
     print("Share of answers agreeing with the AI's claim, by AI quality:")
     print(df.groupby(ai_quality_col)[agrees_ai_col].agg(["count", "mean"]).round(3))
-    table = pd.crosstab(df.loc[scored, ai_quality_col], df.loc[scored, bug_id_correct_col])
+    table = pd.crosstab(df.loc[scored, ai_quality_col], df.loc[scored, user_correct_col])
     print(table)
     if table.shape == (2, 2):
         odds_ratio, p_value = stats.fisher_exact(table)
@@ -151,13 +145,13 @@ def analyze(df):
     # Duration
     print("== Duration (seconds) ==")
     print("Overall mean:", round(df[duration_col].mean(), 1), "median:", round(df[duration_col].median(), 1), "SD:", round(df[duration_col].std(), 1))
-    for by in (ai_quality_col, tp_tn_col, has_bug_col, stimulus_col, bug_id_correct_col):
+    for by in (ai_quality_col, tp_tn_col, has_bug_col, stimulus_col, user_correct_col):
         summarize(df, duration_col, by)
     welch("Duration, good AI vs bad AI", df.loc[good_ai, duration_col], df.loc[bad_ai, duration_col])
     welch("Log duration, good AI vs bad AI", df.loc[good_ai, "log_duration"], df.loc[bad_ai, "log_duration"])
     welch("Log duration, bug vs no bug", df.loc[df[has_bug_col], "log_duration"], df.loc[~df[has_bug_col], "log_duration"])
     welch("Log duration, participant correct vs incorrect",
-        df.loc[df[bug_id_correct_col] == 1, "log_duration"], df.loc[df[bug_id_correct_col] == 0, "log_duration"])
+        df.loc[df[user_correct_col] == 1, "log_duration"], df.loc[df[user_correct_col] == 0, "log_duration"])
     print()
 
     # Trust in the AI (trust_ai coded 1-7)
@@ -171,7 +165,7 @@ def analyze(df):
     # Self-confidence (post_confidence_1, 1-5)
     print("== Self-confidence ==")
     summarize(df, confidence_score_col, ai_quality_col)
-    summarize(df, confidence_score_col, bug_id_correct_col)
+    summarize(df, confidence_score_col, user_correct_col)
     mann_whitney("Confidence, good AI vs bad AI", df.loc[good_ai, confidence_score_col], df.loc[bad_ai, confidence_score_col])
     print()
 
@@ -207,11 +201,11 @@ def analyze(df):
         defect=("defect_type", "first"),
         n=(duration_col, "count"),
         median_duration=(duration_col, "median"),
-        bug_id_accuracy=(bug_id_correct_col, "mean"),
+        user_accuracy=(user_correct_col, "mean"),
         mean_trust=(trust_score_col, "mean"),
         **{col: (col, "first") for col in metric_cols},
     )
-    print(by_stimulus.round(3).T)
+    print(by_stimulus.round(3).T.to_string())
     print()
 
     # Demographics, one row per survey record
